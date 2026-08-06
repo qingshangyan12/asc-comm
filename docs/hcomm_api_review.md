@@ -449,22 +449,23 @@ __aicore__ inline int32_t WriteNbiPrepareEnd(ChannelHandle channel, __ubuf__ uin
 1. **接口数量膨胀**：后续每类接口（Write、WriteValue、WriteReduce、WriteWithNotify、Read、Atomic 等）都要新增 Prepare / PrepareEnd 两个接口，接口数量较大；
 2. **达不到极致性能**：每次 Prepare 均需携带并解析 `channel` / `buff` / `buffLen` 等上下文，热路径上的重复计算无法消除。
 
-基于上述考虑，本次评审计划改为 BatchHandle 方案：先通过 `MakeBatchHandle` 一次性绑定 channel、目的/源基地址与 UB 积攒 buffer，以返回值形式得到批量句柄（`auto h = MakeBatchHandle(...)`，不再使用出参）；随后热路径上的 `WriteNbi` 以模板参数 `T` 接收该句柄，只携带最小参数进行积攒；最后 `BatchCommit` 一次性搬运并提交。
+基于上述考虑，本次评审计划改为 BatchHandle 方案：先通过 `MakeBatchHandle` 一次性绑定 channel、目的/源基地址与 UB 积攒 buffer，以模板化返回值形式得到批量句柄（`auto h = MakeBatchHandle<T>(...)`，句柄类型 `T` 为模板参数，不再使用出参）；随后热路径上的 `WriteNbi` 以模板参数 `T` 接收该句柄，只携带最小参数进行积攒；最后 `BatchCommit` 一次性搬运并提交。
 
 ### 3.2 新增接口
 
 #### 3.2.1 MakeBatchHandle
 
-创建批量句柄：将通信通道、目的/源基地址与调用者提供的 UB 积攒 buffer 绑定到一个批量句柄上，并以返回值形式返回该句柄。
+创建批量句柄：将通信通道、目的/源基地址与调用者提供的 UB 积攒 buffer 绑定到一个批量句柄上，并以返回值形式返回该句柄。句柄类型（出参）定义为模板参数 `T`。
 
 ```cpp
-template <auto const& config = URMA_DEFAULT_CFG>
-__aicore__ inline auto MakeBatchHandle(
+template <typename T, auto const& config = URMA_DEFAULT_CFG>
+__aicore__ inline T MakeBatchHandle(
     ChannelHandle channel, GM_ADDR dst, GM_ADDR src, __ubuf__ uint8_t* buff, uint32_t buffLen);
 ```
 
 | 模板参数 | 说明 |
 | --- | --- |
+| `T` | 批量句柄类型（返回值类型），由调用方显式指定 |
 | `config` | URMA WQE 控制配置，仅 URMA 使用。默认 `URMA_DEFAULT_CFG` |
 
 | 参数 | 方向 | 说明 |
@@ -475,8 +476,8 @@ __aicore__ inline auto MakeBatchHandle(
 | `buff` | 输入 | 调用者提供的用于积攒批量任务的 UB buffer |
 | `buffLen` | 输入 | UB buffer 长度（字节），决定一批可积攒的任务数上限 |
 
-- **返回值**: 批量句柄对象（类型由实现决定，调用侧使用 `auto` 接收：`auto h = MakeBatchHandle(...)`）。该句柄后续作为 `WriteNbi` / `BatchCommit` 的模板入参 `T` 的实参传入。
-- **说明**: 句柄以返回值而非出参形式给出，绑定信息可在编译期随句柄类型携带，利于热路径消除重复计算。
+- **返回值**: 类型为模板参数 `T` 的批量句柄对象，调用侧使用 `auto` 接收：`auto h = MakeBatchHandle<T>(...)`。该句柄后续作为 `WriteNbi` / `BatchCommit` 的模板入参 `T` 的实参传入。
+- **说明**: 句柄以模板化返回值而非出参形式给出，绑定信息可在编译期随句柄类型携带，利于热路径消除重复计算；不同任务类型可通过指定不同的句柄类型 `T` 复用同一个 `MakeBatchHandle` 入口，避免接口数量膨胀。
 
 #### 3.2.2 WriteNbi（批量句柄重载）
 
@@ -544,8 +545,9 @@ __aicore__ inline void BatchWriteExample(ChannelHandle channel, GM_ADDR dstBase,
     pipe.InitBuffer(batchBuf, BATCH_BUFF_LEN);
     __ubuf__ uint8_t* buff = (__ubuf__ uint8_t*)batchBuf.Get<uint8_t>().GetPhyAddr();
 
-    // b) 创建批量句柄：绑定 channel、目的/源基地址与 UB 积攒 buffer，句柄以返回值形式获得
-    auto h = hcomm.MakeBatchHandle(channel, dstBase, srcBase, buff, BATCH_BUFF_LEN);
+    // b) 创建批量句柄：绑定 channel、目的/源基地址与 UB 积攒 buffer，
+    //    句柄类型 T 通过模板参数显式指定，句柄以返回值形式获得
+    auto h = hcomm.MakeBatchHandle<WriteBatchHandle>(channel, dstBase, srcBase, buff, BATCH_BUFF_LEN);
 
     // c) 热路径循环积攒：任务只写入 UB buff，不触发下发（句柄类型 T 自动推导）
     for (uint32_t i = 0; i < BATCH_TASK_NUM; ++i) {
@@ -563,6 +565,6 @@ __aicore__ inline void BatchWriteExample(ChannelHandle channel, GM_ADDR dstBase,
 说明：
 
 - **a) 申请 UB buff 空间**：样例中通过 `TPipe::InitBuffer` + `TBuf` 从 UB 分配 `BATCH_BUFF_LEN` 字节，也可以直接传入其他方式获得的 `__ubuf__ uint8_t*` 地址；buffer 大小决定一批可积攒的任务数上限。
-- **b) MakeBatchHandle**：一次性完成 channel、目的/源基地址与 UB buffer 的绑定，句柄以返回值形式（`auto h = ...`）获得，不再使用出参；之后热路径无需再传递这些上下文。
+- **b) MakeBatchHandle**：一次性完成 channel、目的/源基地址与 UB buffer 的绑定，句柄类型（样例中为 `WriteBatchHandle`）通过模板参数 `T` 显式指定，句柄以返回值形式（`auto h = ...`）获得，不再使用出参；之后热路径无需再传递这些上下文。
 - **c) WriteNbi 循环**：1000 次调用均只做 UB 内的任务积攒，句柄通过模板入参 `T` 传入并自动推导，参数最少、无提交动作，达到极致性能。
 - **d) BatchCommit**：一次 MTE3 搬运把整批任务从 UB 搬到 SQ 并提交，替代原方案中的 `WriteNbiPrepareEnd`；如需等待执行完成，再调用 `Drain`。
