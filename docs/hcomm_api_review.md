@@ -4,7 +4,7 @@
 - **接口来源**:
   - 现有接口: [include/aicore/hcomm/hcomm.h (master)](https://gitcode.com/cann/asc-comm/blob/master/include/aicore/hcomm/hcomm.h)
   - Lock/Unlock 接口: [PR #66 feat(hcomm): add channel lock and unlock interfaces](https://gitcode.com/cann/asc-comm/merge_requests/66)
-- **文档内容**: 第 1 章为当前已有接口；第 2 章为上次评审的批量写接口（WriteNbiPrepare / WriteNbiPrepareEnd）；第 3 章为本次评审新增的批量句柄接口（MakeBatchHandle / WriteNbi / BatchCommit）及使用样例。
+- **文档内容**: 第 1 章为当前已有接口；第 2 章为上次评审的批量写接口（WriteNbiPrepare / WriteNbiPrepareEnd）；第 3 章为本次评审新增的接口：批量句柄接口（MakeBatchHandle / WriteNbi / BatchCommit）、URMA 双边接口（SendNbi / ReceiveNbi）及使用样例。
 
 ---
 
@@ -558,6 +558,103 @@ __aicore__ inline int32_t BatchCommit(T h);
 | `h` | 输入 | 批量句柄（由 `MakeBatchHandle` 返回） |
 
 - **返回值**: `0` 表示成功，`-1` 表示失败。
+
+#### 3.2.4 SendNbi
+
+Send 点到点通信算子的任务下发接口（任务内容：通过指定 channel 将本端 `src` 处长度为 `len` 的数据发送到对端，数据落点由对端通过 `ReceiveNbi` 预投递的接收 buffer 决定）。
+
+```cpp
+/*!
+ * @class Hcomm
+ * @brief The task launching interface of the Send point-to-point communication operator.
+ *        (task content: Send data of length len from local src to the peer through the specified channel.
+ *        The destination address is determined by the receive buffer posted by the peer via ReceiveNbi.)
+ * @tparam commit: true/false true: commit the task immediately; false: do not commit immediately.
+ * @tparam commitPipe: The pipe type to use for commit, PIPE_S supported as default.
+ * @tparam reqPipe: The pipe type to use for req, PIPE_MTE3 supported as default.
+ * @tparam config: URMA WQE control config, only used by URMA. Default: strongly ordered + fence + CQE enabled.
+ * @param [in] channel: The handle of the communication channel.
+ * @param [in] src: The local source address of the data.
+ * @param [in] len: The length of the data to send, using byte as the basic unit.
+ * @return 0 indicates success and -1 indicates failure.
+ * @note Only the UBC_CTP/URMA path supports this interface. Must be called after channel initialization.
+ *       The peer must have posted a matching receive buffer (ReceiveNbi) with a length no smaller than len,
+ *       otherwise the send fails on the remote side.
+ */
+template <
+    bool commit = true, pipe_t commitPipe = PIPE_S, pipe_t reqPipe = PIPE_MTE3,
+    auto const& config = URMA_DEFAULT_CFG>
+__aicore__ inline int32_t SendNbi(ChannelHandle channel, GM_ADDR src, uint64_t len);
+```
+
+| 模板参数 | 说明 |
+| --- | --- |
+| `commit` | `true`: 立即提交任务；`false`: 不立即提交（后续调用 `Commit`），默认 `true` |
+| `commitPipe` | commit 使用的 pipe 类型，默认 `PIPE_S` |
+| `reqPipe` | 请求使用的 pipe 类型，默认 `PIPE_MTE3` |
+| `config` | URMA WQE 控制配置，默认：强序 + fence + 使能 CQE |
+
+| 参数 | 方向 | 说明 |
+| --- | --- | --- |
+| `channel` | 输入 | 通信通道句柄 |
+| `src` | 输入 | 数据的本端源地址 |
+| `len` | 输入 | 发送数据长度（字节） |
+
+- **返回值**: `0` 表示成功，`-1` 表示失败。
+- **约束**: 仅 UBC_CTP/URMA 路径支持；必须在通道初始化后调用；对端须已通过 `ReceiveNbi` 投递长度不小于 `len` 的接收 buffer，否则发送在远端失败。
+
+#### 3.2.5 ReceiveNbi
+
+Receive 点到点通信算子的任务下发接口（任务内容：通过指定 channel 在本端 `dst` 处投递长度为 `len` 的接收 buffer，用于匹配对端的 Send）。
+
+```cpp
+/*!
+ * @class Hcomm
+ * @brief The task launching interface of the Receive point-to-point communication operator.
+ *        (task content: Post a receive buffer of length len at dst to match a Send from the peer
+ *        through the specified channel.)
+ * @tparam commit: true/false true: commit the task immediately; false: do not commit immediately.
+ * @tparam commitPipe: The pipe type to use for commit, PIPE_S supported as default.
+ * @tparam reqPipe: The pipe type to use for req, PIPE_MTE3 supported as default.
+ * @tparam config: URMA WQE control config, only used by URMA. Default: strongly ordered + fence + CQE enabled.
+ * @param [in] channel: The handle of the communication channel.
+ * @param [out] dst: The local destination address to receive the data.
+ * @param [in] len: The length of the receive buffer, using byte as the basic unit.
+ * @return 0 indicates success and -1 indicates failure.
+ * @note Only the UBC_CTP/URMA path supports this interface. Must be called after channel initialization.
+ *       Receive buffers are matched with peer sends in posting order; the buffer must be posted before the
+ *       matching send arrives. Call Drain to wait for the receive completion before consuming the data.
+ */
+template <
+    bool commit = true, pipe_t commitPipe = PIPE_S, pipe_t reqPipe = PIPE_MTE3,
+    auto const& config = URMA_DEFAULT_CFG>
+__aicore__ inline int32_t ReceiveNbi(ChannelHandle channel, GM_ADDR dst, uint64_t len);
+```
+
+| 模板参数 | 说明 |
+| --- | --- |
+| `commit` | `true`: 立即提交任务；`false`: 不立即提交（后续调用 `Commit`），默认 `true` |
+| `commitPipe` | commit 使用的 pipe 类型，默认 `PIPE_S` |
+| `reqPipe` | 请求（下发 RQE）使用的 pipe 类型，默认 `PIPE_MTE3` |
+| `config` | URMA WQE 控制配置，默认：强序 + fence + 使能 CQE |
+
+| 参数 | 方向 | 说明 |
+| --- | --- | --- |
+| `channel` | 输入 | 通信通道句柄 |
+| `dst` | 输出 | 接收数据的本端目的地址 |
+| `len` | 输入 | 接收 buffer 长度（字节） |
+
+- **返回值**: `0` 表示成功，`-1` 表示失败。
+- **约束**: 仅 UBC_CTP/URMA 路径支持；必须在通道初始化后调用；接收 buffer 与对端 Send 按投递顺序匹配，须在匹配的 Send 到达前完成投递；消费 `dst` 数据前须先调用 `Drain` 等待接收完成。
+
+**Send / Receive 设计要点**：
+
+1. **命名**：沿用 `Nbi`（non-blocking interface）后缀，与 `WriteNbi` / `ReadNbi` 对齐。
+2. **参数形态与单边接口的差异**：Send/Receive 为双边语义，`SendNbi` 只有 `src` 没有 `dst`（数据落点由对端 `ReceiveNbi` 预投递的接收 buffer 决定）；`ReceiveNbi` 只有 `dst` 没有 `src`。其余风格与 `WriteNbi` 完全一致。
+3. **模板参数**：保持 `commit / commitPipe / reqPipe / config` 四件套不变。Send 走 SQ、Receive 走 RQ，但下发（`reqPipe` MTE3 搬 WQE）和门铃提交（`commitPipe`）的流水线机制相同，签名对称，便于用户记忆。
+4. **完成语义**：两者都通过既有 `Commit`（`commit = false` 时）和 `Drain` 闭环，不新增等待接口。
+5. **协议约束**：仅 UBC_CTP/URMA 路径支持（与 `WriteReduceNbi` 的写法一致），实现上可用编译期断言限制（与 PR #66 的 Lock/Unlock 做法相同）。
+6. **可扩展性**：如后续需要批量积攒版本，按 BatchHandle 方案增加受 `IsBatchHandle` 约束的同名重载 `SendNbi(T h, GM_ADDR src, uint64_t len)` / `ReceiveNbi(T h, GM_ADDR dst, uint64_t len)` 即可，对外接口名不膨胀。
 
 ### 3.3 使用样例
 
